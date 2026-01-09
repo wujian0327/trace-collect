@@ -14,6 +14,8 @@ use tokio::signal;
 #[derive(Debug, Parser)]
 struct Opt {
     #[clap(short, long)]
+    pid: Option<u32>,
+    #[clap(short, long)]
     container: Option<String>,
 }
 
@@ -29,7 +31,7 @@ struct DataEvent {
     sport: u16,
     dport: u16,
     data_len: u32,
-    payload: [u8; 4096],
+    payload: [u8; 8192],
 }
 
 struct ParsedHttp {
@@ -52,8 +54,24 @@ async fn main() -> anyhow::Result<()> {
     // 初始化日志但同时使用 println 确保可见性
     let _ = aya_log::EbpfLogger::init(&mut ebpf);
 
-    // 处理 Docker 容器过滤
-    if let Some(container_name) = opt.container {
+    // 处理过滤（优先 PID，然后 Docker 容器）
+    let target_pid: Option<u32> = if let Some(pid) = opt.pid {
+        Some(pid)
+    } else if let Some(container_name) = opt.container {
+        // 1. 获取容器的 PID (用于查找 cgroup 路径)
+        let output = Command::new("docker")
+            .args(&["inspect", "--format", "{{.State.Pid}}", &container_name])
+            .output()?;
+
+        if !output.status.success() {
+            return Err(anyhow::anyhow!("Container not found"));
+        }
+        Some(String::from_utf8(output.stdout)?.trim().parse()?)
+    } else {
+        None
+    };
+
+    if let Some(pid) = target_pid {
         // 先开启过滤标志位
         {
             let mut config_map: HashMap<_, u32, u32> =
@@ -63,16 +81,6 @@ async fn main() -> anyhow::Result<()> {
 
         let mut cgroup_map: HashMap<_, u64, u8> =
             HashMap::try_from(ebpf.map_mut("TARGET_CGROUP").unwrap())?;
-
-        // 1. 获取容器的 PID (用于查找 cgroup 路径)
-        let output = Command::new("docker")
-            .args(&["inspect", "--format", "{{.State.Pid}}", &container_name])
-            .output()?;
-
-        if !output.status.success() {
-            return Err(anyhow::anyhow!("Container not found"));
-        }
-        let pid: u32 = String::from_utf8(output.stdout)?.trim().parse()?;
 
         // 2. 从 /proc/<pid>/cgroup 获取 cgroup 路径
         // 对于 cgroup v2, 格式通常是 "0::/some/path"
@@ -90,8 +98,8 @@ async fn main() -> anyhow::Result<()> {
         let cgroup_id = metadata.ino();
 
         println!(
-            "✅ Container: {}, Cgroup ID: {}, Path: {}",
-            container_name, cgroup_id, full_cgroup_path
+            "✅ PID: {}, Cgroup ID: {}, Path: {}",
+            pid, cgroup_id, full_cgroup_path
         );
         cgroup_map.insert(cgroup_id, 1, 0)?;
     } else {
@@ -115,12 +123,12 @@ async fn main() -> anyhow::Result<()> {
     // 每个 CPU 一个 buffer
     let mut bufs = Vec::new();
     for cpu_id in aya::util::online_cpus().unwrap_or_default() {
-        let buf = perf_array.open(cpu_id, None)?;
+        let buf = perf_array.open(cpu_id, Some(1024))?;
         bufs.push(buf);
     }
 
     let mut buffers = (0..10)
-        .map(|_| BytesMut::with_capacity(8792))
+        .map(|_| BytesMut::with_capacity(1024 * 8 * 8))
         .collect::<Vec<_>>();
 
     info!("Waiting for Ctrl-C...");
@@ -156,40 +164,63 @@ async fn main() -> anyhow::Result<()> {
                             let payload_slice = &event.payload[..valid_len];
 
 
-                            // 调用上面的解析函数
-                            let parsed = parse_and_decode(payload_slice);
+
 
                             let direction = match event.kind {
                                 1 => "SEND",
                                 2 => "RECV",
                                 _ => "UNKNOWN",
                             };
+                             let direction_flag = match event.kind {
+                                1 => "->",
+                                2 => "<-",
+                                _ => "?",
+                            };
                             println!("===============================================================");
                             println!(
-                                "CAPTURED: [{}] PID={} {}:{} -> {}:{} TotalLen={}",
-                                direction, event.pid, saddr, sport, daddr, dport, valid_len
+                                "CAPTURED: [{}] PID={} {}:{} {} {}:{} TotalLen={}",
+                                direction, event.pid, saddr, sport, direction_flag, daddr, dport, valid_len
                             );
-
-                            // --- 单独打印 Header ---
-                            if !parsed.header.is_empty() && !parsed.header.starts_with("[No Header") {
-                                println!("--- HEADER ---");
-                                // 去掉每行末尾多余的 \r，看起来更整洁
-                                println!("{}", parsed.header.replace("\r", ""));
+                            // 如果payload_slice都是0，则跳过解析
+                            if payload_slice.iter().all(|&b| b == 0) {
+                                println!("(Payload is all zeros, skipping parsing)");
+                                continue;
                             }
-
-                            // --- 单独打印 Body ---
-                            println!("--- BODY ({}) ---", parsed.protocol);
-                            if parsed.body.is_empty() {
-                                println!("(Empty)");
-                            } else {
-                                // 如果 Body 太长，可以考虑只打印前 500 字符，或者全部打印
-                                // 这里我们选择全部打印，但把连续换行符处理一下
-                                println!("{}", parsed.body.trim());
+                            // 直接utf8解码，如果失败则显示为二进制
+                            match std::str::from_utf8(payload_slice) {
+                                Ok(text) => {
+                                    println!("--- RAW PAYLOAD (UTF-8) ---");
+                                    println!("{}", text);
+                                }
+                                Err(_) => {
+                                    println!("--- RAW PAYLOAD (Binary) ---");
+                                    println!("skip printing binary data of length {}", valid_len);
+                                    // println!("{:?}", payload_slice);
+                                }
                             }
+                            // let parsed = parse_and_decode(payload_slice);
+
+                            //     // --- 单独打印 Header ---
+                            //     if !parsed.header.is_empty() && !parsed.header.starts_with("[No Header") {
+                            //         println!("--- HEADER ---");
+                            //         // 去掉每行末尾多余的 \r，看起来更整洁
+                            //         println!("{}", parsed.header.replace("\r", ""));
+                            //     }
+
+                            //     // --- 单独打印 Body ---
+                            //     println!("--- BODY ({}) ---", parsed.protocol);
+                            //     if parsed.body.is_empty() {
+                            //         println!("(Empty)");
+                            //     } else {
+                            //         // 如果 Body 太长，可以考虑只打印前 500 字符，或者全部打印
+                            //         // 这里我们选择全部打印，但把连续换行符处理一下
+                            //         println!("{}", parsed.body.trim());
+                            //     }
+                            // }
                         }
                     }
-                }
-                tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                    }
+                tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
             } => {}
         }
     }
@@ -285,108 +316,7 @@ fn parse_and_decode(payload: &[u8]) -> ParsedHttp {
     }
 }
 
-// 暴力解析 Protobuf 中的字符串
-fn brute_force_protobuf_strings(data: &[u8]) -> Vec<String> {
-    let mut results = Vec::new();
-    let mut i = 0;
-
-    // Protobuf 是紧凑二进制，我们遍历整个数组
-    while i < data.len() {
-        // 1. 尝试读取 Varint 作为 Tag (Key)
-        // 在 Protobuf 中，Tag 通常占 1 个字节 (field_number < 16)
-        // Tag = (field_number << 3) | wire_type
-        let tag = data[i];
-        let wire_type = tag & 0x07;
-        let field_number = tag >> 3;
-
-        // 我们只对 Wire Type 2 (Length Delimited) 感兴趣
-        // 因为 String, Bytes, Embedded Messages 都是 Type 2
-        if wire_type == 2 {
-            // 假设 Tag 只占 1 字节 (最常见情况)，后面紧跟的是 Length (Varint)
-            if i + 1 < data.len() {
-                let len_byte = data[i + 1];
-                // 简化处理：假设长度小于 128 (只占1字节)，大字符串先忽略
-                if len_byte < 128 {
-                    let len = len_byte as usize;
-                    let start = i + 2;
-                    let end = start + len;
-
-                    if end <= data.len() {
-                        let potential_str_slice = &data[start..end];
-                        // 核心判断：这段二进制是合法的 UTF-8 文本吗？
-                        // 且长度大于 1 (过滤掉无意义的单字符)
-                        if let Ok(s) = std::str::from_utf8(potential_str_slice) {
-                            // 过滤掉不可见字符，增加准确率
-                            if s.len() > 1 && s.chars().all(|c| !c.is_control()) {
-                                results.push(format!("Field#{}: \"{}\"", field_number, s));
-                                // 跳过这段已识别的数据
-                                i = end;
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // 如果没匹配上，步进 1 字节继续盲搜
-        i += 1;
-    }
-    results
-}
-
 // 尝试解析 gRPC 包装
-fn try_parse_grpc(payload: &[u8]) -> String {
-    // 至少需要 9 (HTTP2 Frame) + 5 (gRPC Header) = 14 字节
-    if payload.len() < 14 {
-        return "Data too short".to_string();
-    }
-
-    // --- Layer 1: HTTP/2 Frame Header ---
-    // 字节 0-2: Length
-    // 字节 3: Type (0x00 = DATA)
-    let frame_type = payload[3];
-    if frame_type != 0x00 {
-        return format!("HTTP/2 Frame (Type=0x{:02x}, Not DATA)", frame_type);
-    }
-
-    // --- Layer 2: gRPC Header ---
-    // 跳过 HTTP/2 的 9 字节头
-    let grpc_payload = &payload[9..];
-
-    // gRPC Header: [Flag(1)] + [Length(4)]
-    let compressed_flag = grpc_payload[0];
-    let msg_len = u32::from_be_bytes([
-        grpc_payload[1],
-        grpc_payload[2],
-        grpc_payload[3],
-        grpc_payload[4],
-    ]) as usize;
-
-    let mut info = format!(
-        "gRPC Message (Len={}, Compressed={})",
-        msg_len,
-        compressed_flag == 1
-    );
-
-    // --- Layer 3: Protobuf Data ---
-    let protobuf_data = &grpc_payload[5..];
-
-    // 如果压缩了，我们没办法在不解压的情况下读内容
-    if compressed_flag == 1 {
-        info.push_str(" [Gzipped Content - Cannot Parse]");
-        return info;
-    }
-
-    // 开始暴力提取字符串
-    let strings = brute_force_protobuf_strings(protobuf_data);
-    if !strings.is_empty() {
-        info.push_str("\n   [Extracted Strings]:\n");
-        for s in strings {
-            info.push_str(&format!("    - {}\n", s));
-        }
-    } else {
-        info.push_str("\n   [No readable strings found]");
-    }
-
-    info
+fn try_parse_grpc(_payload: &[u8]) -> String {
+    "".to_string()
 }
