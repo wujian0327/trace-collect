@@ -191,8 +191,8 @@ async fn main() -> anyhow::Result<()> {
                             };
                             println!("===============================================================");
                             println!(
-                                "CAPTURED: [{}] PID={} {}:{} {} {}:{} TotalLen={}",
-                                direction, event.pid, saddr, sport, direction_flag, daddr, dport, valid_len
+                                "CAPTURED: [{}] PID={} Sock={} Timestamp={} {}:{} {} {}:{} TotalLen={}",
+                                direction, event.pid, event.sock_ptr, event.timestamp, saddr, sport, direction_flag, daddr, dport, valid_len
                             );
                             // 如果payload_slice都是0，则跳过解析
                             if payload_slice.iter().all(|&b| b == 0) {
@@ -209,8 +209,8 @@ async fn main() -> anyhow::Result<()> {
                                     if let Some(ref mut file) = output_file {
                                         let _ = writeln!(file, "===============================================================");
                                         let _ = writeln!(file,
-                                            "CAPTURED: [{}] PID={} {}:{} {} {}:{} TotalLen={}",
-                                            direction, event.pid, saddr, sport, direction_flag, daddr, dport, valid_len
+                                            "CAPTURED: [{}] PID={} Sock={} Timestamp={} {}:{} {} {}:{} TotalLen={}",
+                                            direction, event.pid, event.sock_ptr, event.timestamp, saddr, sport, direction_flag, daddr, dport, valid_len
                                         );
                                         let _ = writeln!(file, "--- RAW PAYLOAD (UTF-8) ---");
                                         let _ = writeln!(file, "{}", text);
@@ -224,8 +224,8 @@ async fn main() -> anyhow::Result<()> {
                                     if let Some(ref mut file) = output_file {
                                         let _ = writeln!(file, "===============================================================");
                                         let _ = writeln!(file,
-                                            "CAPTURED: [{}] PID={} {}:{} {} {}:{} TotalLen={}",
-                                            direction, event.pid, saddr, sport, direction_flag, daddr, dport, valid_len
+                                            "CAPTURED: [{}] PID={} Sock={} Timestamp={} {}:{} {} {}:{} TotalLen={}",
+                                            direction, event.pid, event.sock_ptr, event.timestamp, saddr, sport, direction_flag, daddr, dport, valid_len
                                         );
                                         let _ = writeln!(file, "--- RAW PAYLOAD (Binary) ---");
                                         let _ = writeln!(file, "skip printing binary data of length {}", valid_len);
