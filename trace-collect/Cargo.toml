@@ -24,6 +24,8 @@ tokio = { workspace = true, features = [
     "signal",
     "time",
 ] }
+flate2 = "1.0"
+
 [build-dependencies]
 anyhow = { workspace = true }
 aya-build = { workspace = true }
