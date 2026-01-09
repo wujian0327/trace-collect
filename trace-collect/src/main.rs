@@ -8,7 +8,9 @@ use std::process::Command;
 use log::info;
 use clap::Parser;
 use flate2::read::GzDecoder;
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::io::Write;
 use tokio::signal;
 
 #[derive(Debug, Parser)]
@@ -17,6 +19,8 @@ struct Opt {
     pid: Option<u32>,
     #[clap(short, long)]
     container: Option<String>,
+    #[clap(short, long)]
+    output: Option<String>,
 }
 
 // 对应内核态的结构体
@@ -131,6 +135,18 @@ async fn main() -> anyhow::Result<()> {
         .map(|_| BytesMut::with_capacity(1024 * 8 * 8))
         .collect::<Vec<_>>();
 
+    // 打开输出文件（如果指定了）
+    let mut output_file = if let Some(output_path) = &opt.output {
+        Some(
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(output_path)?,
+        )
+    } else {
+        None
+    };
+
     info!("Waiting for Ctrl-C...");
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -163,9 +179,6 @@ async fn main() -> anyhow::Result<()> {
                             let valid_len = std::cmp::min(len, event.payload.len());
                             let payload_slice = &event.payload[..valid_len];
 
-
-
-
                             let direction = match event.kind {
                                 1 => "SEND",
                                 2 => "RECV",
@@ -191,11 +204,32 @@ async fn main() -> anyhow::Result<()> {
                                 Ok(text) => {
                                     println!("--- RAW PAYLOAD (UTF-8) ---");
                                     println!("{}", text);
+
+                                    // 写入到文件
+                                    if let Some(ref mut file) = output_file {
+                                        let _ = writeln!(file, "===============================================================");
+                                        let _ = writeln!(file,
+                                            "CAPTURED: [{}] PID={} {}:{} {} {}:{} TotalLen={}",
+                                            direction, event.pid, saddr, sport, direction_flag, daddr, dport, valid_len
+                                        );
+                                        let _ = writeln!(file, "--- RAW PAYLOAD (UTF-8) ---");
+                                        let _ = writeln!(file, "{}", text);
+                                    }
                                 }
                                 Err(_) => {
                                     println!("--- RAW PAYLOAD (Binary) ---");
                                     println!("skip printing binary data of length {}", valid_len);
-                                    // println!("{:?}", payload_slice);
+
+                                    // 写入到文件
+                                    if let Some(ref mut file) = output_file {
+                                        let _ = writeln!(file, "===============================================================");
+                                        let _ = writeln!(file,
+                                            "CAPTURED: [{}] PID={} {}:{} {} {}:{} TotalLen={}",
+                                            direction, event.pid, saddr, sport, direction_flag, daddr, dport, valid_len
+                                        );
+                                        let _ = writeln!(file, "--- RAW PAYLOAD (Binary) ---");
+                                        let _ = writeln!(file, "skip printing binary data of length {}", valid_len);
+                                    }
                                 }
                             }
                             // let parsed = parse_and_decode(payload_slice);
