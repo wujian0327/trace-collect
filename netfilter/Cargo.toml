@@ -1,0 +1,15 @@
+[package]
+name = "netfilter"
+version = "0.1.0"
+license.workspace = true
+edition.workspace = true
+
+[dependencies]
+nfq = "0.2.5"
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reqwest = { version = "0.12", features = ["json"] }
+pnet = "0.35.0"
+anyhow = "1.0"
+httparse = "1.8"

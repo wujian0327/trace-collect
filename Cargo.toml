@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = [
+members = ["netfilter",
     "trace-collect",
     "trace-collect-common",
     "trace-collect-ebpf",
