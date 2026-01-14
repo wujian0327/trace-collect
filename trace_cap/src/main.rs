@@ -96,27 +96,44 @@ fn main() -> Result<()> {
 
     println!("✅ Sniffer is running...");
 
-    while let Ok(packet) = cap.next_packet() {
-        if let Some(log) = process_packet(
-            packet.data,
-            &args.http_ports,
-            &args.sql_ports,
-            &mut sessions,
-        ) {
-            print_log(&log);
-            wtr.write_record(&[
-                &log.start_time,
-                &log.end_time,
-                &log.duration_ms.to_string(),
-                &log.src,
-                &log.dst,
-                &log.protocol,
-                &log.action,
-                &log.status,
-                &log.request_info,
-                &log.response_body,
-            ])?;
-            wtr.flush()?;
+    // 替换原来的 while let Ok(...) 循环
+    loop {
+        match cap.next_packet() {
+            Ok(packet) => {
+                // 这里放原来的 process_packet 逻辑
+                if let Some(log) = process_packet(
+                    packet.data,
+                    &args.http_ports,
+                    &args.sql_ports,
+                    &mut sessions,
+                ) {
+                    print_log(&log);
+                    // ... 写 CSV ...
+                    wtr.write_record(&[
+                        &log.start_time,
+                        &log.end_time,
+                        &log.duration_ms.to_string(),
+                        &log.src,
+                        &log.dst,
+                        &log.protocol,
+                        &log.action,
+                        &log.status,
+                        &log.request_info,
+                        &log.response_body,
+                    ])
+                    .ok(); // 忽略 CSV 写入错误防止 panic
+                    wtr.flush().ok();
+                }
+            }
+            Err(pcap::Error::TimeoutExpired) => {
+                // 超时了，没抓到包。这很正常，继续下一次循环！
+                continue;
+            }
+            Err(e) => {
+                // 真正的错误（比如网卡掉线），打印并退出
+                eprintln!("❌ Error capturing packet: {:?}", e);
+                break;
+            }
         }
     }
     Ok(())
