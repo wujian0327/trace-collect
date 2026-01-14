@@ -3,7 +3,7 @@ resolver = "2"
 members = ["netfilter", "netfilter_sql",
     "trace-collect",
     "trace-collect-common",
-    "trace-collect-ebpf",
+    "trace-collect-ebpf", "trace_cap",
 ]
 default-members = ["trace-collect", "trace-collect-common"]
 

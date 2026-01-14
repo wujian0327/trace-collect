@@ -78,6 +78,12 @@ async fn main() -> Result<()> {
             }
         };
 
+        println!(
+            "Packet: {} -> {}  ",
+            ip_packet.get_source(),
+            ip_packet.get_destination(),
+        );
+
         // 解析 TCP
         let tcp_packet = match TcpPacket::new(ip_packet.payload()) {
             Some(p) => p,
