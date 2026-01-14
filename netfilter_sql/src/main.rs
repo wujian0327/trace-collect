@@ -5,10 +5,11 @@ use std::io::{Write, stdout};
 
 // 监听端口：如果不确定，先设为数据库实际端口
 // 国网常用端口可能是 3306 (MySQL魔改), 5236 (达梦), 5432 (人大金仓), 或自定义中间件端口
-const TARGET_PORTS: &[u16] = &[3306, 5236, 5432, 8080, 9000, 18600];
+const TARGET_PORTS: &[u16] = &[3306, 5236, 5432, 8080, 9000];
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    println!("🚀 SGCC/NDS Driver Sniffer Started...");
     println!("I will scan packets for SQL keywords to find the protocol offset.");
 
     let mut queue = Queue::open()?;
