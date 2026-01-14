@@ -19,3 +19,8 @@ sudo iptables -D INPUT -s 172.17.0.14 -p tcp -j NFQUEUE --queue-num 0 2>/dev/nul
 
 sudo iptables -D OUTPUT -p tcp --dport 5000 -j NFQUEUE --queue-num 0 2>/dev/null
 sudo iptables -D INPUT -p tcp --sport 5000 -j NFQUEUE --queue-num 0 2>/dev/null
+
+sudo iptables -L INPUT -n --line-numbers | grep NFQUEUE
+sudo iptables -D INPUT 1
+sudo iptables -L OUTPUT -n --line-numbers | grep NFQUEUE
+sudo iptables -D OUTPUT 1
