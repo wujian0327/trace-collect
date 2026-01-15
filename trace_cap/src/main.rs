@@ -3,8 +3,7 @@ use chrono::Local;
 use clap::Parser;
 use csv::Writer;
 use pnet::packet::Packet;
-use pnet::packet::ethernet::{EtherTypes, EthernetPacket};
-use pnet::packet::ipv4::Ipv4Packet;
+use pnet::packet::ipv4::Ipv4Packet; // 不需要 EthernetPacket 了，直接跳过链路层
 use pnet::packet::tcp::TcpPacket;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -21,7 +20,7 @@ struct Args {
     #[arg(long, value_delimiter = ',', default_value = "80,8080,3000,5000")]
     http_ports: Vec<u16>,
 
-    #[arg(long, value_delimiter = ',', default_value = "3306,5432,5236")]
+    #[arg(long, value_delimiter = ',', default_value = "3306,5432,5236,1433")]
     sql_ports: Vec<u16>,
 }
 
@@ -56,11 +55,12 @@ struct SessionKey {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    println!("🚀 Stateful Sniffer (HTTP + SQL Results) Started...");
+    println!("🚀 Stateful Sniffer (HTTP + SQL/UTF-16LE) Started...");
 
     let csv_path = "traffic_log.csv";
     init_csv(csv_path)?;
 
+    // 1. 获取设备
     let device = if let Some(name) = args.interface {
         pcap::Device::list()?
             .into_iter()
@@ -72,6 +72,7 @@ fn main() -> Result<()> {
 
     println!("📡 Listening on: {}", device.name);
 
+    // 2. 打开抓包句柄
     let mut cap = pcap::Capture::from_device(device)?
         .promisc(true)
         .snaplen(65535)
@@ -79,6 +80,7 @@ fn main() -> Result<()> {
         .immediate_mode(true)
         .open()?;
 
+    // 3. 设置过滤器
     let mut all_ports = Vec::new();
     all_ports.extend(args.http_ports.clone());
     all_ports.extend(args.sql_ports.clone());
@@ -90,25 +92,45 @@ fn main() -> Result<()> {
         .join(" or ");
     cap.filter(&filter_str, true)?;
 
+    // 4. [关键] 判断链路层偏移量 (解决 Docker/Any 问题)
+    let link_type = cap.get_datalink();
+    let header_offset = match link_type {
+        pcap::Linktype::ETHERNET => 14,
+        pcap::Linktype::LINUX_SLL => 16, // "any" 设备通常是这个
+        _ => {
+            eprintln!(
+                "⚠️ Warning: Unknown link type {:?}, assuming Ethernet (14)",
+                link_type
+            );
+            14
+        }
+    };
+    println!("ℹ️ LinkType: {:?} (Offset: {})", link_type, header_offset);
+
     let file = OpenOptions::new().append(true).open(csv_path)?;
     let mut wtr = Writer::from_writer(file);
     let mut sessions: HashMap<SessionKey, PendingRequest> = HashMap::new();
 
     println!("✅ Sniffer is running...");
 
-    // 替换原来的 while let Ok(...) 循环
     loop {
         match cap.next_packet() {
             Ok(packet) => {
-                // 这里放原来的 process_packet 逻辑
+                // 安全检查：防止包太短 panic
+                if packet.data.len() <= header_offset {
+                    continue;
+                }
+
+                // 传入 header_offset
                 if let Some(log) = process_packet(
                     packet.data,
+                    header_offset,
                     &args.http_ports,
                     &args.sql_ports,
                     &mut sessions,
                 ) {
                     print_log(&log);
-                    // ... 写 CSV ...
+
                     wtr.write_record(&[
                         &log.start_time,
                         &log.end_time,
@@ -121,37 +143,33 @@ fn main() -> Result<()> {
                         &log.request_info,
                         &log.response_body,
                     ])
-                    .ok(); // 忽略 CSV 写入错误防止 panic
+                    .ok();
                     wtr.flush().ok();
                 }
             }
-            Err(pcap::Error::TimeoutExpired) => {
-                // 超时了，没抓到包。这很正常，继续下一次循环！
-                continue;
-            }
+            Err(pcap::Error::TimeoutExpired) => continue,
             Err(e) => {
-                // 真正的错误（比如网卡掉线），打印并退出
-                eprintln!("❌ Error capturing packet: {:?}", e);
-                break;
+                eprintln!("❌ Error: {:?}", e);
+                // 稍微休眠防止死循环刷屏
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }
-    Ok(())
 }
 
 fn process_packet(
     data: &[u8],
+    offset: usize, // 接收动态偏移量
     http_ports: &[u16],
     sql_ports: &[u16],
     sessions: &mut HashMap<SessionKey, PendingRequest>,
 ) -> Option<TrafficLog> {
-    // ⚠️ 如果用 any 设备，请加上 offset 判断逻辑
-    let eth = EthernetPacket::new(data)?;
-    if eth.get_ethertype() != EtherTypes::Ipv4 {
-        return None;
-    }
+    // [修改] 直接跳过链路层，从 offset 开始解析 IP
+    let ip_data = &data[offset..];
 
-    let ip = Ipv4Packet::new(eth.payload())?;
+    // 假设是 IPv4，如果需要 IPv6 可在此扩展
+    let ip = Ipv4Packet::new(ip_data)?;
+
     if ip.get_next_level_protocol() != pnet::packet::ip::IpNextHeaderProtocols::Tcp {
         return None;
     }
@@ -167,11 +185,7 @@ fn process_packet(
     let src_port = tcp.get_source();
     let dst_port = tcp.get_destination();
 
-    // ---------------------------------------------------------
-    //  通用会话处理逻辑 (HTTP & SQL)
-    // ---------------------------------------------------------
-
-    // 1. 判断是否是发往服务器的请求 (Client -> Server)
+    // --- 1. 请求处理 (Client -> Server) ---
     let is_http_req = http_ports.contains(&dst_port);
     let is_sql_req = sql_ports.contains(&dst_port);
 
@@ -183,7 +197,6 @@ fn process_packet(
             server_port: dst_port,
         };
 
-        // 尝试解析 HTTP 请求
         if is_http_req {
             if let Some((method, path)) = try_parse_http_req(payload) {
                 sessions.insert(
@@ -197,9 +210,8 @@ fn process_packet(
                     },
                 );
             }
-        }
-        // 尝试解析 SQL 请求
-        else if is_sql_req {
+        } else if is_sql_req {
+            // [关键] 使用支持 UTF-16 的解析器
             if let Some((op, query)) = try_parse_sql_req(payload) {
                 sessions.insert(
                     key,
@@ -213,15 +225,14 @@ fn process_packet(
                 );
             }
         }
-        return None; // 请求包本身不产生日志
+        return None;
     }
 
-    // 2. 判断是否是发回客户端的响应 (Server -> Client)
+    // --- 2. 响应处理 (Server -> Client) ---
     let is_http_resp = http_ports.contains(&src_port);
     let is_sql_resp = sql_ports.contains(&src_port);
 
     if is_http_resp || is_sql_resp {
-        // 反转 Key 查找 Session
         let key = SessionKey {
             client_ip: dst_ip,
             client_port: dst_port,
@@ -240,13 +251,9 @@ fn process_packet(
                     resp_body = body;
                 }
             } else if req.protocol == "SQL" {
-                // SQL 响应处理：提取可见字符
                 resp_body = extract_ascii_string(payload);
-
-                // 简单的错误检测 (MySQL ERR 包通常以 0xFF 开头，但这里 payload 有 4字节头部)
-                // 这里只做最简单的文本提取，不深度解析协议
                 if resp_body.is_empty() {
-                    resp_body = "[Binary Data / No Text Found]".to_string();
+                    resp_body = "[Binary/No Text]".to_string();
                 }
             }
 
@@ -268,39 +275,13 @@ fn process_packet(
     None
 }
 
-// --- SQL 响应“脏”解析器 ---
-fn extract_ascii_string(data: &[u8]) -> String {
-    // 过滤掉不可见字符，只保留 ASCII 可打印字符 (32-126)
-    // 为了美观，把连续的不可见字符替换成一个 "."
-    let mut result = String::new();
-    let mut last_was_dot = false;
-
-    for &b in data {
-        if b >= 32 && b <= 126 {
-            result.push(b as char);
-            last_was_dot = false;
-        } else {
-            if !last_was_dot {
-                result.push('.'); // 用点代替乱码
-                last_was_dot = true;
-            }
-        }
-    }
-
-    // 截取前 200 个字符避免刷屏
-    if result.len() > 200 {
-        result.truncate(200);
-        result.push_str("...");
-    }
-
-    result
-}
-
-// --- SQL 请求解析器 (复用之前的逻辑) ---
+// --- SQL 请求解析器 (升级版：支持 UTF-8 和 UTF-16LE) ---
 fn try_parse_sql_req(data: &[u8]) -> Option<(String, String)> {
     let keywords = [
         "SELECT", "INSERT", "UPDATE", "DELETE", "call ", "BEGIN", "COMMIT",
     ];
+
+    // 1. 尝试标准 UTF-8/ASCII 匹配
     for &kw in keywords.iter() {
         if let Some(offset) = find_subsequence(data, kw.as_bytes()) {
             let sql_full = String::from_utf8_lossy(&data[offset..]);
@@ -309,10 +290,53 @@ fn try_parse_sql_req(data: &[u8]) -> Option<(String, String)> {
             return Some((kw.trim().to_string(), clean_preview));
         }
     }
+
+    // 2. [新增] 尝试 UTF-16LE 匹配 (针对你抓到的 d6 03 包)
+    for &kw in keywords.iter() {
+        // 将关键字转为 LE 字节: "SELECT" -> [S, 0, E, 0...]
+        let kw_utf16: Vec<u8> = kw.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+
+        if let Some(offset) = find_subsequence(data, &kw_utf16) {
+            // 找到后，将剩余部分按 u16 数组读取并转 String
+            let remaining_bytes = &data[offset..];
+            let u16_vec: Vec<u16> = remaining_bytes
+                .chunks_exact(2)
+                .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+                .collect();
+
+            if let Ok(sql_full) = String::from_utf16(&u16_vec) {
+                let preview: String = sql_full.chars().take(100).collect();
+                let clean_preview = preview.replace('\n', " ").replace('\r', "");
+                // 标记一下是 UTF-16 解出来的
+                return Some((format!("{} (U16)", kw.trim()), clean_preview));
+            }
+        }
+    }
+
     None
 }
 
-// --- HTTP 解析 (保持不变) ---
+fn extract_ascii_string(data: &[u8]) -> String {
+    let mut result = String::new();
+    let mut last_was_dot = false;
+    for &b in data {
+        if b >= 32 && b <= 126 {
+            result.push(b as char);
+            last_was_dot = false;
+        } else {
+            if !last_was_dot {
+                result.push('.');
+                last_was_dot = true;
+            }
+        }
+    }
+    if result.len() > 200 {
+        result.truncate(200);
+        result.push_str("...");
+    }
+    result
+}
+
 fn try_parse_http_resp(data: &[u8]) -> Option<(u16, String, String)> {
     let mut headers = [httparse::Header {
         name: "",
@@ -377,7 +401,7 @@ fn print_log(log: &TrafficLog) {
         "\x1b[32m"
     } else {
         "\x1b[33m"
-    }; // Green or Yellow (SQL)
+    };
     println!(
         "{} | {}[{}] {} ({}ms) {}",
         log.end_time, color, log.protocol, log.action, log.duration_ms, "\x1b[0m"
