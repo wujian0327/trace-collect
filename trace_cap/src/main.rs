@@ -7,6 +7,7 @@ use pnet::packet::ipv4::Ipv4Packet; // 不需要 EthernetPacket 了，直接跳�
 use pnet::packet::tcp::TcpPacket;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Instant;
@@ -385,8 +386,17 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn init_csv(path: &str) -> Result<()> {
+    // 只有当文件不存在时（第一次创建），才写入 BOM 和表头
     if !Path::new(path).exists() {
-        let file = OpenOptions::new().create(true).write(true).open(path)?;
+        let mut file = OpenOptions::new().create(true).write(true).open(path)?;
+
+        // ---------------------------------------------------------
+        // ✅ 核心修复：写入 UTF-8 BOM (0xEF, 0xBB, 0xBF)
+        // 告诉 Excel 这是一个 UTF-8 文件，不要用 GBK 打开
+        // ---------------------------------------------------------
+        file.write_all(b"\xEF\xBB\xBF")?;
+
+        // 接下来再初始化 CSV Writer
         let mut wtr = Writer::from_writer(file);
         wtr.write_record(&[
             "Start", "End", "Duration", "Src", "Dst", "Proto", "Action", "Status", "Req", "Resp",
